@@ -12,18 +12,6 @@ import { AuthService } from '../auth/auth.service';
 import type { Role } from '../generated/prisma/client';
 import { OrderDto, StaffOrderDto } from './dto/order-response.dto';
 
-function toClientOrder(order: StaffOrderDto): OrderDto {
-  return {
-    id: order.id,
-    status: order.status,
-    total: order.total,
-    comment: order.comment,
-    pickupAt: order.pickupAt,
-    createdAt: order.createdAt,
-    items: order.items,
-  };
-}
-
 const STAFF_ROOM = 'staff';
 const STAFF_ROLES: Role[] = ['barista', 'manager', 'admin'];
 const userRoom = (userId: number) => `user:${userId}`;
@@ -31,7 +19,7 @@ const userRoom = (userId: number) => `user:${userId}`;
 type SocketUser = { id: number; role: Role };
 
 // События (BACKEND.md §5):
-//   order.created — персоналу, новый заказ (StaffOrderDto);
+//   order.created — персоналу, оплаченный заказ (StaffOrderDto);
 //   order.updated — персоналу StaffOrderDto, клиенту-владельцу OrderDto.
 // CORS и cookie — в SocketIoAdapter (main.ts).
 @WebSocketGateway({ namespace: '/orders' })
@@ -90,11 +78,13 @@ export class OrdersGateway implements OnGatewayInit, OnGatewayConnection {
     this.server?.to(STAFF_ROOM).emit('order.created', order);
   }
 
-  orderUpdated(order: StaffOrderDto, userId: number): void {
+  orderUpdated(order: StaffOrderDto): void {
     this.server?.to(STAFF_ROOM).emit('order.updated', order);
-    // Клиенту — в форме OrderDto, без имени: это его же заказ.
-    this.server
-      ?.to(userRoom(userId))
-      .emit('order.updated', toClientOrder(order));
+  }
+
+  // Гость без аккаунта в сокете не участвует: его страница опрашивает заказ.
+  orderUpdatedForClient(order: OrderDto, userId: number | null): void {
+    if (userId === null) return;
+    this.server?.to(userRoom(userId)).emit('order.updated', order);
   }
 }

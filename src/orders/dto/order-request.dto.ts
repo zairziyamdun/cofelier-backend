@@ -15,6 +15,7 @@ import {
   ValidateNested,
 } from 'class-validator';
 
+import { Phone } from '../../common/phone';
 import { TrimToNull } from '../../common/transforms';
 import { OrderStatus } from '../../generated/prisma/enums';
 
@@ -69,6 +70,13 @@ export class CreateOrderDto {
   @ValidateNested({ each: true })
   @Type(() => OrderLineDto)
   items!: OrderLineDto[];
+
+  @ApiProperty({
+    example: '+7 700 123 45 67',
+    description: 'Связаться с гостем, если что-то не так с заказом',
+  })
+  @Phone()
+  phone!: string;
 
   @ApiPropertyOptional({ type: String, nullable: true, example: 'Без сахара' })
   @TrimToNull()

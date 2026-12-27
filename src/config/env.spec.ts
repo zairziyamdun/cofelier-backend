@@ -31,6 +31,15 @@ describe('validateEnv', () => {
     expect(env.JWT_TTL_SECONDS).toBe(604_800);
   });
 
+  it('оплата: в проде провайдер задаётся явно', () => {
+    expect(validateEnv(base).PAYMENT_PROVIDER).toBeUndefined();
+    const production = { ...base, NODE_ENV: 'production' };
+    expect(() => validateEnv(production)).toThrow(/PAYMENT_PROVIDER/);
+    expect(
+      validateEnv({ ...production, PAYMENT_PROVIDER: 'test' }).PAYMENT_PROVIDER,
+    ).toBe('test');
+  });
+
   it('приводит PORT из строки к числу', () => {
     expect(validateEnv({ ...base, PORT: '5000' }).PORT).toBe(5000);
   });

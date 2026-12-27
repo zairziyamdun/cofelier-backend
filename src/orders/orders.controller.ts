@@ -2,10 +2,13 @@ import {
   Body,
   Controller,
   Get,
+  HttpCode,
+  HttpStatus,
   Param,
   ParseIntPipe,
   Patch,
   Post,
+  UseGuards,
 } from '@nestjs/common';
 import {
   ApiBadRequestResponse,
@@ -17,11 +20,14 @@ import {
   ApiOkResponse,
   ApiOperation,
   ApiTags,
+  ApiTooManyRequestsResponse,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
+import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
 
 import type { AuthUser } from '../common/auth-user';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
+import { OptionalAuth } from '../common/decorators/optional-auth.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
 import { CreateOrderDto, UpdateOrderStatusDto } from './dto/order-request.dto';
 import {
@@ -29,7 +35,10 @@ import {
   RepeatOrderDto,
   StaffOrderDto,
 } from './dto/order-response.dto';
+import { PickupDto } from './dto/payment.dto';
+import { ORDER_THROTTLE } from './order-throttle';
 import { OrdersService } from './orders.service';
+import { RepeatOrderService } from './repeat-order.service';
 
 @ApiTags('orders')
 @ApiCookieAuth()
@@ -37,19 +46,26 @@ import { OrdersService } from './orders.service';
 @ApiForbiddenResponse({ description: 'Недостаточно прав' })
 @Controller('orders')
 export class OrdersController {
-  constructor(private readonly ordersService: OrdersService) {}
+  constructor(
+    private readonly ordersService: OrdersService,
+    private readonly repeatService: RepeatOrderService,
+  ) {}
 
+  // Без входа: гость оставляет телефон, а заказ видит по секрету ссылки.
   @Post()
-  @Roles('client')
-  @ApiOperation({ summary: 'Предзаказ клиента; оплата при получении' })
+  @OptionalAuth()
+  @UseGuards(ThrottlerGuard)
+  @Throttle(ORDER_THROTTLE)
+  @ApiOperation({ summary: 'Предзаказ гостя или клиента; дальше — оплата' })
+  @ApiTooManyRequestsResponse({ description: 'Слишком много попыток' })
   @ApiCreatedResponse({ type: OrderDto })
   @ApiBadRequestResponse({ description: 'Ошибка в корзине или времени' })
   @ApiConflictResponse({ description: 'Позиции нет в меню или в наличии' })
   create(
-    @CurrentUser() user: AuthUser,
+    @CurrentUser() user: AuthUser | undefined,
     @Body() dto: CreateOrderDto,
   ): Promise<OrderDto> {
-    return this.ordersService.create(user.id, dto);
+    return this.ordersService.create(user, dto);
   }
 
   // Только свои заказы: userId — из токена, не из запроса.
@@ -69,7 +85,7 @@ export class OrdersController {
   })
   @ApiOkResponse({ type: RepeatOrderDto })
   repeatLast(@CurrentUser() user: AuthUser): Promise<RepeatOrderDto> {
-    return this.ordersService.repeatLast(user.id);
+    return this.repeatService.lastOf(user.id);
   }
 
   @Get('queue')
@@ -78,6 +94,17 @@ export class OrdersController {
   @ApiOkResponse({ type: [StaffOrderDto] })
   findQueue(): Promise<StaffOrderDto[]> {
     return this.ordersService.findQueue();
+  }
+
+  @Post('pickup')
+  @Roles('barista', 'manager', 'admin')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Выдать готовый заказ по коду гостя' })
+  @ApiOkResponse({ type: StaffOrderDto })
+  @ApiNotFoundResponse({ description: 'Заказа с таким кодом нет' })
+  @ApiConflictResponse({ description: 'Заказ ещё не готов' })
+  pickUp(@Body() dto: PickupDto): Promise<StaffOrderDto> {
+    return this.ordersService.pickUp(dto.code);
   }
 
   @Patch(':id/status')
