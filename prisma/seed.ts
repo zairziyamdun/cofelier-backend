@@ -51,6 +51,10 @@ const SEED_PHOTOS: Record<string, string> = {
   'Апельсиновый тоник': 'drink-tonic.webp',
   'Матча латте': 'drink-matcha.webp',
   Какао: 'drink-cocoa.webp',
+  'Чай в чайнике': 'drink-tea.webp',
+  Круассан: 'dessert-croissant.webp',
+  Чизкейк: 'dessert-cheesecake.webp',
+  'Шоколадное печенье': 'dessert-cookie.webp',
 };
 
 async function seedPhoto(
@@ -182,6 +186,7 @@ const menu: SeedCategory[] = [
     items: [
       {
         name: 'Матча латте',
+        description: 'Японская матча и взбитое молоко',
         portion: '350 мл',
         price: 1900,
       },
@@ -212,12 +217,13 @@ const menu: SeedCategory[] = [
       },
       {
         name: 'Чизкейк',
-        description: 'Классический нью-йорк',
+        description: 'Нежный сливочный, на песочной основе',
         portion: '130 г',
         price: 2000,
       },
       {
         name: 'Шоколадное печенье',
+        description: 'Мягкое внутри, с кусочками тёмного шоколада',
         portion: '60 г',
         price: 700,
       },
