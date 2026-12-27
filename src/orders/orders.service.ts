@@ -1,37 +1,27 @@
 import {
   BadRequestException,
   ConflictException,
-  HttpException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 
+import type { AuthUser } from '../common/auth-user';
 import type { OrderStatus } from '../generated/prisma/client';
 import { MenuService } from '../menu/menu.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateOrderDto } from './dto/order-request.dto';
-import {
-  OrderDto,
-  RepeatLineDto,
-  RepeatOrderDto,
-  StaffOrderDto,
-} from './dto/order-response.dto';
+import { OrderDto, StaffOrderDto } from './dto/order-response.dto';
+import { newTrackingToken, payUntil } from './order-payment';
+import { OrderPaymentsService } from './order-payments.service';
 import { ACTIVE_STATUSES, canTransition, statusLabels } from './order-status';
 import { OrdersGateway } from './orders.gateway';
-import { toOrderDto, toStaffOrderDto } from './orders.mapper';
+import { toOrderDto, toStaffOrderDto, withDetails } from './orders.mapper';
 
 const MY_ORDERS_LIMIT = 20;
 // Время получения: не раньше «сейчас» (с запасом на часы клиента) и не позже суток.
 const PICKUP_PAST_TOLERANCE_MS = 5 * 60 * 1000;
 const PICKUP_MAX_AHEAD_MS = 24 * 60 * 60 * 1000;
-
-const withItems = {
-  items: {
-    orderBy: { id: 'asc' as const },
-    include: { modifiers: { orderBy: { id: 'asc' as const } } },
-  },
-};
-const withItemsAndCustomer = { ...withItems, user: { select: { name: true } } };
 
 @Injectable()
 export class OrdersService {
@@ -39,9 +29,18 @@ export class OrdersService {
     private readonly prisma: PrismaService,
     private readonly menuService: MenuService,
     private readonly gateway: OrdersGateway,
+    private readonly paymentsService: OrderPaymentsService,
   ) {}
 
-  async create(userId: number, dto: CreateOrderDto): Promise<OrderDto> {
+  // user — вошедший клиент; без него заказ гостевой. Персоналу заказ появится
+  // только после оплаты (OrderPaymentsService.confirm).
+  async create(
+    user: AuthUser | undefined,
+    dto: CreateOrderDto,
+  ): Promise<OrderDto> {
+    if (user && user.role !== 'client') {
+      throw new ForbiddenException('Предзаказ оформляют клиенты');
+    }
     const pickupAt = this.parsePickupAt(dto.pickupAt);
     // Цены, доступность и добавки — только из меню, а не из запроса.
     const lines = await this.menuService.resolveOrderLines(
@@ -68,7 +67,10 @@ export class OrdersService {
     // Заказ и его позиции создаются одной операцией (вложенный create атомарен).
     const order = await this.prisma.order.create({
       data: {
-        userId,
+        userId: user?.id ?? null,
+        phone: dto.phone,
+        status: 'awaiting_payment',
+        trackingToken: newTrackingToken(),
         total,
         comment: dto.comment ?? null,
         pickupAt,
@@ -79,11 +81,8 @@ export class OrdersService {
           })),
         },
       },
-      include: withItemsAndCustomer,
+      include: withDetails,
     });
-
-    // Событие — после записи в БД: персонал не увидит заказ, которого нет.
-    this.gateway.orderCreated(toStaffOrderDto(order));
     return toOrderDto(order);
   }
 
@@ -92,71 +91,41 @@ export class OrdersService {
       where: { userId },
       orderBy: { createdAt: 'desc' },
       take: MY_ORDERS_LIMIT,
-      include: withItems,
+      include: withDetails,
     });
     return orders.map(toOrderDto);
   }
 
-  // «Повторить»: последний не отменённый заказ, каждая строка проверена по
-  // текущему меню отдельно — одна закончившаяся позиция не мешает остальным.
-  async repeatLast(userId: number): Promise<RepeatOrderDto> {
-    const order = await this.prisma.order.findFirst({
-      where: { userId, status: { not: 'cancelled' } },
-      orderBy: { createdAt: 'desc' },
-      include: withItems,
+  async findByToken(trackingToken: string): Promise<OrderDto> {
+    const order = await this.prisma.order.findUnique({
+      where: { trackingToken },
+      include: withDetails,
     });
-    if (!order) return { orderId: null, createdAt: null, lines: [] };
-
-    const lines: RepeatLineDto[] = [];
-    for (const item of order.items) {
-      const base = {
-        menuItemId: item.menuItemId,
-        name: item.name,
-        quantity: item.quantity,
-      };
-      // Вариант удалили из меню — копия названия есть, а собрать заново нечем.
-      if (item.modifiers.some((modifier) => modifier.optionId === null)) {
-        lines.push({
-          ...base,
-          modifiers: [],
-          available: false,
-          reason: 'Добавки к этой позиции изменились',
-        });
-        continue;
-      }
-      const modifiers = item.modifiers.map((modifier) => ({
-        optionId: modifier.optionId ?? 0,
-        quantity: modifier.quantity,
-      }));
-      lines.push({
-        ...base,
-        modifiers,
-        ...(await this.checkLine(item.menuItemId, item.quantity, modifiers)),
-      });
+    if (!order) throw new NotFoundException('Заказ не найден');
+    const deadline = payUntil(order);
+    if (deadline && deadline.getTime() <= Date.now()) {
+      // Гость смотрит на экран — не ждём минутной уборки.
+      await this.paymentsService.cancelExpired(order.id);
+      return this.findByToken(trackingToken);
     }
-    return {
-      orderId: order.id,
-      createdAt: order.createdAt.toISOString(),
-      lines,
-    };
+    return toOrderDto(order);
   }
 
-  private async checkLine(
-    menuItemId: number,
-    quantity: number,
-    modifiers: { optionId: number; quantity: number }[],
-  ): Promise<{ available: boolean; reason: string | null }> {
-    try {
-      await this.menuService.resolveOrderLines([
-        { menuItemId, quantity, modifiers },
-      ]);
-      return { available: true, reason: null };
-    } catch (error) {
-      if (error instanceof HttpException) {
-        return { available: false, reason: repeatReason(error.message) };
-      }
-      throw error;
+  // Гость завёл аккаунт и сохраняет заказ в историю; чужой не отобрать.
+  async claim(trackingToken: string, userId: number): Promise<OrderDto> {
+    await this.prisma.order.updateMany({
+      where: { trackingToken, userId: null },
+      data: { userId },
+    });
+    const order = await this.prisma.order.findUnique({
+      where: { trackingToken },
+      include: withDetails,
+    });
+    if (!order) throw new NotFoundException('Заказ не найден');
+    if (order.userId !== userId) {
+      throw new ConflictException('Заказ уже сохранён в другом аккаунте');
     }
+    return toOrderDto(order);
   }
 
   // Очередь персонала: активные заказы, старые сверху.
@@ -164,9 +133,24 @@ export class OrdersService {
     const orders = await this.prisma.order.findMany({
       where: { status: { in: ACTIVE_STATUSES } },
       orderBy: { createdAt: 'asc' },
-      include: withItemsAndCustomer,
+      include: withDetails,
     });
     return orders.map(toStaffOrderDto);
+  }
+
+  // Гость назвал код: выдаём готовый заказ.
+  async pickUp(code: string): Promise<StaffOrderDto> {
+    const order = await this.prisma.order.findUnique({
+      where: { pickupCode: code },
+      select: { id: true, status: true },
+    });
+    if (!order) throw new NotFoundException('Заказа с таким кодом нет');
+    if (order.status !== 'ready') {
+      throw new ConflictException(
+        `Заказ № ${order.id} ещё не готов: «${statusLabels[order.status]}»`,
+      );
+    }
+    return this.changeStatus(order.id, 'completed');
   }
 
   async changeStatus(id: number, to: OrderStatus): Promise<StaffOrderDto> {
@@ -182,19 +166,31 @@ export class OrdersService {
     }
 
     // Условие на прежний статус: два бариста не переведут один заказ дважды.
-    const { count } = await this.prisma.order.updateMany({
-      where: { id, status: current.status },
-      data: { status: to },
+    // Отмена оплаченного и отметка «вернуть деньги» — вместе или никак.
+    const isFinal = to === 'completed' || to === 'cancelled';
+    await this.prisma.$transaction(async (tx) => {
+      const { count } = await tx.order.updateMany({
+        where: { id, status: current.status },
+        data: { status: to, ...(isFinal && { pickupCode: null }) },
+      });
+      if (count === 0) {
+        throw new ConflictException('Заказ уже изменили — обновите очередь');
+      }
+      if (to === 'cancelled') {
+        await tx.payment.updateMany({
+          where: { orderId: id, status: 'paid' },
+          data: { status: 'refund_pending' },
+        });
+      }
     });
-    if (count === 0) {
-      throw new ConflictException('Заказ уже изменили — обновите очередь');
-    }
+    if (to === 'cancelled') await this.paymentsService.refundPending(id);
 
     const order = await this.prisma.order.findUniqueOrThrow({
       where: { id },
-      include: withItemsAndCustomer,
+      include: withDetails,
     });
-    this.gateway.orderUpdated(toStaffOrderDto(order), order.userId);
+    this.gateway.orderUpdated(toStaffOrderDto(order));
+    this.gateway.orderUpdatedForClient(toOrderDto(order), order.userId);
     return toStaffOrderDto(order);
   }
 
@@ -216,10 +212,4 @@ export class OrdersService {
 
 function formatTenge(value: number): string {
   return `${value.toLocaleString('ru-RU')} ₸`;
-}
-
-// Тексты проверки написаны для оформления («— уберите из корзины»); для
-// «Повторить» корзины ещё нет — хвост с советом убираем.
-function repeatReason(message: string): string {
-  return message.replace(/ — (уберите из корзины|обновите корзину)$/, '');
 }

@@ -1,6 +1,7 @@
 import { ApiProperty } from '@nestjs/swagger';
 
 import { OrderStatus } from '../../generated/prisma/enums';
+import { ORDER_PAYMENT_STATES, type OrderPaymentState } from '../order-payment';
 
 export class OrderItemModifierDto {
   @ApiProperty({ example: 'Молоко' })
@@ -50,7 +51,7 @@ export class OrderItemDto {
   modifiers!: OrderItemModifierDto[];
 }
 
-export class OrderDto {
+export class OrderBaseDto {
   @ApiProperty({ example: 12 })
   id!: number;
 
@@ -74,8 +75,48 @@ export class OrderDto {
   @ApiProperty({ type: String, format: 'date-time' })
   createdAt!: string;
 
+  @ApiProperty({
+    enum: ORDER_PAYMENT_STATES,
+    enumName: 'OrderPaymentState',
+    nullable: true,
+    description: 'null — старый заказ с оплатой при получении',
+  })
+  paymentStatus!: OrderPaymentState | null;
+
   @ApiProperty({ type: [OrderItemDto] })
   items!: OrderItemDto[];
+}
+
+// Заказ для его владельца: гостя со ссылкой или вошедшего клиента.
+export class OrderDto extends OrderBaseDto {
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description: 'Секрет ссылки /order/<token>',
+  })
+  trackingToken!: string | null;
+
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    example: '4827',
+    description: 'Код выдачи: есть с оплаты до выдачи',
+  })
+  pickupCode!: string | null;
+
+  @ApiProperty({
+    type: String,
+    format: 'date-time',
+    nullable: true,
+    description: 'До какого момента можно оплатить; null — уже не нужно',
+  })
+  payUntil!: string | null;
+
+  @ApiProperty({ description: 'Последняя попытка оплаты не прошла' })
+  lastPaymentFailed!: boolean;
+
+  @ApiProperty({ description: 'Сохранён в аккаунте клиента' })
+  inAccount!: boolean;
 }
 
 export class RepeatModifierDto {
@@ -133,8 +174,14 @@ export class RepeatOrderDto {
   lines!: RepeatLineDto[];
 }
 
-// Заказ для персонала: плюс имя клиента, чтобы позвать его к стойке.
-export class StaffOrderDto extends OrderDto {
-  @ApiProperty({ example: 'Анна' })
+// Заказ для персонала: кто забирает и как с ним связаться.
+export class StaffOrderDto extends OrderBaseDto {
+  @ApiProperty({ example: 'Анна', description: 'Без аккаунта — «Гость»' })
   customerName!: string;
+
+  @ApiProperty({ type: String, nullable: true, example: '+77001234567' })
+  customerPhone!: string | null;
+
+  @ApiProperty({ description: 'Выдаётся по коду, который назовёт гость' })
+  needsPickupCode!: boolean;
 }

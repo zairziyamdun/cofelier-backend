@@ -84,7 +84,7 @@ export class MenuService {
       where: {
         order: {
           createdAt: { gte: popularWindowStart(now) },
-          status: { not: 'cancelled' },
+          status: { notIn: ['cancelled', 'awaiting_payment'] },
         },
       },
       _sum: { quantity: true },

@@ -51,6 +51,14 @@ const envSchema = z
         .transform((value) => value.replace(/\/+$/, ''))
         .optional(),
     ),
+    // Кто проводит оплату. test — страница «Тестовая оплата» без денег; в проде
+    // задаётся явно, чтобы заказы «бесплатно» не включились сами.
+    PAYMENT_PROVIDER: z.preprocess(
+      emptyAsUndefined,
+      z
+        .enum(['test'], { message: 'PAYMENT_PROVIDER — пока только test' })
+        .optional(),
+    ),
     // true — разово: роль «админ», включить аккаунт и пароль из ADMIN_PASSWORD.
     ADMIN_RESET_PASSWORD: z.preprocess(
       (value) =>
@@ -64,6 +72,16 @@ const envSchema = z
         .optional()
         .transform((value) => value === 'true'),
     ),
+  })
+  .superRefine((env, ctx) => {
+    if (env.NODE_ENV === 'production' && !env.PAYMENT_PROVIDER) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['PAYMENT_PROVIDER'],
+        message:
+          'в проде задаётся явно (test — тестовая оплата, без настоящих денег)',
+      });
+    }
   })
   .superRefine((env, ctx) => {
     // Хранилище — всё или ничего: наполовину заданное — ошибка при старте.

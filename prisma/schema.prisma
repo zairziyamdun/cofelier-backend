@@ -171,6 +171,8 @@ enum MenuBadge {
 
 // Жизненный цикл заказа: переходы — orders/order-status.ts.
 enum OrderStatus {
+  // Оформлен, но не оплачен: бариста его не видит, через 15 минут отменяется.
+  awaiting_payment
   new
   accepted
   preparing
@@ -180,22 +182,69 @@ enum OrderStatus {
 }
 
 model Order {
-  id        Int         @id @default(autoincrement())
-  userId    Int         @map("user_id")
-  user      User        @relation(fields: [userId], references: [id], onDelete: Restrict)
-  status    OrderStatus @default(new)
+  id            Int         @id @default(autoincrement())
+  // null — заказ гостя без аккаунта.
+  userId        Int?        @map("user_id")
+  user          User?       @relation(fields: [userId], references: [id], onDelete: Restrict)
+  // «+77001234567»; null — заказы до появления оплаты на сайте.
+  phone         String?
+  // Секрет ссылки /order/<token>: по ней гость видит заказ без входа.
+  trackingToken String?     @unique @map("tracking_token")
+  // Код выдачи: появляется после оплаты, стирается при выдаче и отмене —
+  // поэтому уникален среди действующих заказов, а коды используются повторно.
+  pickupCode    String?     @unique @map("pickup_code")
+  status        OrderStatus @default(new)
   // Сумма в целых тенге — считает сервер по ценам меню на момент заказа.
-  total     Int
-  comment   String?
+  total         Int
+  comment       String?
   // Когда клиент заберёт заказ; null — «как можно скорее».
-  pickupAt  DateTime?   @map("pickup_at")
-  createdAt DateTime    @default(now()) @map("created_at")
-  updatedAt DateTime    @updatedAt @map("updated_at")
-  items     OrderItem[]
+  pickupAt      DateTime?   @map("pickup_at")
+  createdAt     DateTime    @default(now()) @map("created_at")
+  updatedAt     DateTime    @updatedAt @map("updated_at")
+  items         OrderItem[]
+  payments      Payment[]
 
   @@index([status, createdAt])
   @@index([userId, createdAt])
   @@map("orders")
+}
+
+// Чем гость платит: выбирает на сайте до перехода в банк.
+enum PaymentMethod {
+  kaspi
+  halyk
+  other_bank
+  card
+}
+
+enum PaymentStatus {
+  pending
+  paid
+  failed
+  // Деньги надо вернуть: провайдер ещё не подтвердил возврат.
+  refund_pending
+  refunded
+}
+
+// Попытка оплаты: у заказа их может быть несколько (отказался — выбрал другой банк).
+model Payment {
+  id         Int           @id @default(autoincrement())
+  orderId    Int           @map("order_id")
+  order      Order         @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  // Кто проводит оплату: «test» — без настоящих денег.
+  provider   String
+  // Номер оплаты у провайдера: по нему приходит подтверждение.
+  externalId String        @unique @map("external_id")
+  method     PaymentMethod
+  // Сумма в целых тенге.
+  amount     Int
+  status     PaymentStatus @default(pending)
+  createdAt  DateTime      @default(now()) @map("created_at")
+  updatedAt  DateTime      @updatedAt @map("updated_at")
+
+  @@index([orderId])
+  @@index([status])
+  @@map("payments")
 }
 
 model OrderItem {

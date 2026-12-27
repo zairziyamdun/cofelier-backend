@@ -44,6 +44,7 @@ services:
       PORT: 4000
       DATABASE_URL: postgresql://${POSTGRES_USER:-cofelier}:${POSTGRES_PASSWORD:-cofelier}@db:5432/${POSTGRES_DB:-cofelier}?schema=public
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+      PAYMENT_PROVIDER: ${PAYMENT_PROVIDER:-test}
     ports:
       - '4000:4000'
     depends_on:
