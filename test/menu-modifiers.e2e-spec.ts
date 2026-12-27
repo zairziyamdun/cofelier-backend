@@ -14,6 +14,7 @@ import type {
   RepeatOrderDto,
 } from '../src/orders/dto/order-response.dto';
 import { PrismaService } from '../src/prisma/prisma.service';
+import { payOrder, TEST_PHONE } from './helpers/payments';
 import { testUsers } from './helpers/users';
 
 describe('Добавки и заказ с добавками (e2e)', () => {
@@ -48,7 +49,10 @@ describe('Добавки и заказ с добавками (e2e)', () => {
   }
 
   const order = (body: object) =>
-    api().post('/api/orders').set('Cookie', users.cookie(client)).send(body);
+    api()
+      .post('/api/orders')
+      .set('Cookie', users.cookie(client))
+      .send({ phone: TEST_PHONE, ...body });
 
   beforeAll(async () => {
     const moduleFixture: TestingModule = await Test.createTestingModule({
@@ -305,6 +309,7 @@ describe('Добавки и заказ с добавками (e2e)', () => {
         ],
       }).expect(201)
     ).body as OrderDto;
+    await payOrder(app, created);
 
     await api()
       .delete(`/api/menu/modifier-groups/${temp.id}`)
@@ -350,6 +355,7 @@ describe('Добавки и заказ с добавками (e2e)', () => {
         .post('/api/orders')
         .set('Cookie', cookie)
         .send({
+          phone: TEST_PHONE,
           items: [
             {
               menuItemId: item.id,
@@ -363,6 +369,10 @@ describe('Добавки и заказ с добавками (e2e)', () => {
         })
         .expect(201)
     ).body as OrderDto;
+
+    // Неоплаченный заказ — ещё не «прошлый раз».
+    expect((await repeat()).orderId).toBeNull();
+    await payOrder(app, placed);
 
     const fresh = await repeat();
     expect(fresh.orderId).toBe(placed.id);

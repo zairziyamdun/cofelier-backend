@@ -13,6 +13,7 @@ import type {
   StaffOrderDto,
 } from '../src/orders/dto/order-response.dto';
 import { PrismaService } from '../src/prisma/prisma.service';
+import { payOrder, TEST_PHONE } from './helpers/payments';
 import { testUsers } from './helpers/users';
 
 describe('Заказы (e2e)', () => {
@@ -33,7 +34,13 @@ describe('Заказы (e2e)', () => {
 
   const api = () => request(app.getHttpServer());
   const order = (user: User, body: object) =>
-    api().post('/api/orders').set('Cookie', users.cookie(user)).send(body);
+    api()
+      .post('/api/orders')
+      .set('Cookie', users.cookie(user))
+      .send({ phone: TEST_PHONE, ...body });
+  // Заказ, который уже видит бариста: оформлен и оплачен.
+  const paidOrder = async (user: User, body: object) =>
+    payOrder(app, (await order(user, body).expect(201)).body as OrderDto);
   const setStatus = (user: User, id: number, status: string) =>
     api()
       .patch(`/api/orders/${id}/status`)
@@ -133,7 +140,10 @@ describe('Заказы (e2e)', () => {
     }).expect(201);
     const created = response.body as OrderDto;
     expect(created).toMatchObject({
-      status: 'new',
+      status: 'awaiting_payment',
+      paymentStatus: 'unpaid',
+      pickupCode: null,
+      inAccount: true,
       total: 1600 * 2 + 1200,
       comment: 'Без сахара',
       pickupAt: null,
@@ -196,8 +206,7 @@ describe('Заказы (e2e)', () => {
     expect((response.body as OrderDto).pickupAt).toBe(inHalfHour);
   });
 
-  it('оформить заказ может только клиент', async () => {
-    await api().post('/api/orders').send({ items: [] }).expect(401);
+  it('сотрудник предзаказ не оформляет', async () => {
     await order(barista, {
       items: [{ menuItemId: latte.id, quantity: 1 }],
     }).expect(403);
@@ -222,6 +231,7 @@ describe('Заказы (e2e)', () => {
       .get('/api/orders/queue')
       .set('Cookie', users.cookie(client))
       .expect(403);
+    await paidOrder(client, { items: [{ menuItemId: latte.id, quantity: 1 }] });
     const queue = await api()
       .get('/api/orders/queue')
       .set('Cookie', users.cookie(barista))
@@ -233,11 +243,9 @@ describe('Заказы (e2e)', () => {
   });
 
   it('статусы: только по шагам, клиент менять не может', async () => {
-    const created = (
-      await order(client, {
-        items: [{ menuItemId: croissant.id, quantity: 1 }],
-      }).expect(201)
-    ).body as OrderDto;
+    const created = await paidOrder(client, {
+      items: [{ menuItemId: croissant.id, quantity: 1 }],
+    });
 
     await setStatus(client, created.id, 'accepted').expect(403);
     await setStatus(barista, created.id, 'ready').expect(409);
@@ -249,11 +257,9 @@ describe('Заказы (e2e)', () => {
   });
 
   it('выданный заказ уходит из очереди', async () => {
-    const created = (
-      await order(client, {
-        items: [{ menuItemId: latte.id, quantity: 1 }],
-      }).expect(201)
-    ).body as OrderDto;
+    const created = await paidOrder(client, {
+      items: [{ menuItemId: latte.id, quantity: 1 }],
+    });
     for (const status of ['accepted', 'preparing', 'ready', 'completed']) {
       await setStatus(barista, created.id, status).expect(200);
     }
@@ -309,11 +315,9 @@ describe('Заказы (e2e)', () => {
     await new Promise((resolve) => setTimeout(resolve, 200));
 
     const createdEvent = nextEvent<StaffOrderDto>(staffSocket, 'order.created');
-    const created = (
-      await order(client, {
-        items: [{ menuItemId: latte.id, quantity: 3 }],
-      }).expect(201)
-    ).body as OrderDto;
+    const created = await paidOrder(client, {
+      items: [{ menuItemId: latte.id, quantity: 3 }],
+    });
     const staffSees = await createdEvent;
     expect(staffSees).toMatchObject({
       id: created.id,
@@ -344,11 +348,9 @@ describe('Заказы (e2e)', () => {
     await nextEvent(socket, 'connect');
     await new Promise((resolve) => setTimeout(resolve, 200));
 
-    const created = (
-      await order(client, {
-        items: [{ menuItemId: latte.id, quantity: 1 }],
-      }).expect(201)
-    ).body as OrderDto;
+    const created = await paidOrder(client, {
+      items: [{ menuItemId: latte.id, quantity: 1 }],
+    });
     const updated = nextEvent<OrderDto>(socket, 'order.updated');
     await setStatus(barista, created.id, 'accepted').expect(200);
     expect(await updated).toMatchObject({ id: created.id, status: 'accepted' });
