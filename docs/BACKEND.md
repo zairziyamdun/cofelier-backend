@@ -29,8 +29,11 @@ src/
                       порядок категорий; slug.ts — транслит для slug          (есть)
                       MenuPhotosService — фото позиций; menu-photo-processing.ts
                       — проверка и размеры (sharp)                            (есть)
+  payments/           PaymentProvider — банк; пока TestPaymentProvider без денег    (есть)
   storage/            StorageService — фото в S3 или на диске API; FilesController (есть)
-  orders/             OrdersService, OrdersGateway (/orders), order-status.ts      (есть)
+  orders/             OrdersService, OrdersGateway (/orders), order-status.ts;     (есть)
+                      OrderPaymentsService — оплата, возврат, отмена неоплаченных;
+                      GuestOrdersController — заказ по ссылке без входа
 socket-io.adapter.ts  Socket.IO с CORS сайта и cookie (подключается в main.ts)     (есть)
 prisma/
   schema.prisma       схема БД: меню (с фото), пользователи, заказы                (есть)
@@ -49,7 +52,8 @@ Dockerfile            многоступенчатая сборка; при ст
 | `auth` | `users` | — |
 | `users` | `prisma` | `UsersService` |
 | `menu` | `prisma` | `MenuService` (проверка цены и стоп-листа для заказа) |
-| `orders` | `prisma`, `menu` | — |
+| `payments` | — | `PaymentProvider` |
+| `orders` | `prisma`, `menu`, `auth`, `payments` | — |
 
 Циклов нет; `forwardRef` — признак ошибки в границах, а не решение.
 
@@ -69,6 +73,7 @@ Dockerfile            многоступенчатая сборка; при ст
 - Глобальные guards (есть, `APP_GUARD` в `app.module.ts`): `JwtAuthGuard` →
   `RolesGuard`. Порядок важен: сначала кто, потом можно ли.
 - `@Public()` — без входа; `@Roles('manager', 'admin')` — список ролей;
+  `@OptionalAuth()` — и гость, и вошедший (пользователь или `undefined`);
   без декоратора — любой вошедший. Без входа — `401 «Нужно войти»`, без
   роли — `403 «Недостаточно прав»`.
 - JWT: payload `{ sub: userId }`, срок — `JWT_TTL_SECONDS`. **Роль в токене не
@@ -139,7 +144,11 @@ Dockerfile            многоступенчатая сборка; при ст
 | `GET/POST /menu/modifier-groups`, `PATCH/DELETE /menu/modifier-groups/:id` | ✔ | | | | ✔ | ✔ |
 | `POST /menu/modifier-groups/:id/options`, `PATCH/DELETE /menu/modifier-options/:id` | ✔ | | | | ✔ | ✔ |
 | `PUT /menu/items/:id/modifier-groups` | ✔ | | | | ✔ | ✔ |
-| `POST /orders` | ✔ | | ✔ | | | |
+| `POST /orders` (без входа — гостевой заказ) | ✔ | ✔ | ✔ | | | |
+| `GET /orders/track/:token`, `GET …/repeat`, `POST …/pay` (по секрету ссылки) | ✔ | ✔ | ✔ | ✔ | ✔ | ✔ |
+| `POST /orders/track/:token/claim` (сохранить в аккаунт) | ✔ | | ✔ | | | |
+| `GET /payments/test/:id`, `POST …/confirm`, `POST …/decline` (тестовая оплата) | ✔ | ✔ | ✔ | ✔ | ✔ | ✔ |
+| `POST /orders/pickup` (выдать по коду) | ✔ | | | ✔ | ✔ | ✔ |
 | `GET /orders/my` (только свои) | ✔ | | ✔ | | | |
 | `GET /orders/my/repeat` (последний свой заказ для «Повторить») | ✔ | | ✔ | | | |
 | `GET /orders/queue` | ✔ | | | ✔ | ✔ | ✔ |
@@ -259,11 +268,12 @@ Dockerfile            многоступенчатая сборка; при ст
 ## 4. БД и Prisma
 
 - Модели (есть): `MenuCategory` (slug, name, sortOrder), `MenuItem`
-  (name, description, portion, price, imageUrl, inStopList, badges, newUntil,
+  (name, description, portion, price, inStopList, badges, newUntil,
   popularOverride, sortOrder).
   Наружу `inStopList` уходит как `isAvailable` — видна, но не заказать.
 - Модели (есть): `User` (email, passwordHash, role, name, isActive),
-  `Order` (userId, status, total, comment, pickupAt) и `OrderItem`
+  `Order` (userId — `null` у гостя, phone, trackingToken, pickupCode, status,
+  total, comment, pickupAt), `Payment` (попытка оплаты) и `OrderItem`
   (menuItemId, name и price — копия на момент заказа, quantity).
 - `MenuItem.isArchived`: позиция, которая есть в заказах, при удалении
   уходит в архив (скрыта из меню и панели, заказать нельзя), а не удаляется —
@@ -276,11 +286,12 @@ Dockerfile            многоступенчатая сборка; при ст
 - Создание заказа с позициями — одна `$transaction`.
 - Переход статуса — проверка допустимого перехода в сервисе
   (`new → accepted → preparing → ready → completed`, `cancelled` — из `new`
-  и `accepted`).
+  и `accepted`). Из `awaiting_payment` выводят только оплата и истёкший срок.
 
 ### Заказы (есть)
 
-- Оформляет только клиент. В запросе — `menuItemId`, `quantity` и выбранные
+- Оформляет гость или клиент (сотрудник — `403`); телефон обязателен и
+  хранится как `+77001234567` (`common/phone.ts`). В запросе — `menuItemId`, `quantity` и выбранные
   добавки (`modifiers: [{ optionId, quantity? }]`); **цен в запросе нет**
   (лишние поля — `400`). Позиции, добавки и цену за штуку проверяет и считает
   `MenuService.resolveOrderLines` (модуль заказов в таблицы меню не ходит).
@@ -300,12 +311,35 @@ Dockerfile            многоступенчатая сборка; при ст
   названиями статусов.
 - Смена статуса — `updateMany` с условием на прежний статус: два бариста
   одновременно не переведут заказ дважды (второй получит `409`).
-- Очередь — активные заказы (`new`…`ready`), старые сверху, с именем клиента.
+- Очередь — активные заказы (`new`…`ready`), старые сверху, с именем (у гостя —
+  «Гость») и телефоном. Код выдачи и секрет ссылки персоналу не отдаются.
 - «Повторить» — `GET /orders/my/repeat`: последний не отменённый заказ клиента,
   каждая строка проверена по текущему меню отдельно (`available`, `reason`):
   одна закончившаяся позиция не мешает остальным. В копии добавки хранится
   `optionId` (удалили вариант из меню — `null`, строка «добавки изменились»).
   Цены не отдаются — сайт считает их по свежему меню.
+
+### Оплата и код выдачи (есть)
+
+- `POST /orders` создаёт заказ `awaiting_payment` с `trackingToken` (192 бита):
+  это секрет ссылки `/order/<token>` и единственный «вход» гостя.
+  `POST …/pay` создаёт попытку `Payment` и отдаёт `redirectUrl` провайдера.
+- Оплаченным заказ делает только подтверждение провайдера
+  (`OrderPaymentsService.confirm`): одной транзакцией `Payment → paid`,
+  `Order → new` и `pickupCode`. Повторное подтверждение ничего не меняет.
+- `pickupCode` — 4 цифры, `@unique`; стирается при выдаче и отмене, поэтому
+  уникален среди действующих заказов. Занят — транзакция повторяется с новым.
+- Деньги пришли, а заказ уже отменён или оплачен другой попыткой — оплата
+  сразу `refund_pending` и возвращается.
+- Отмена оплаченного заказа и отметка `refund_pending` — одна транзакция,
+  потом `provider.refund`. Сбой не отменяет отмену: возврат повторяется раз в
+  минуту. Поэтому `refund` у провайдера обязан быть идемпотентным.
+- Неоплаченный заказ отменяется через 15 минут (`PAYMENT_WINDOW_MS`): раз в
+  минуту и при открытии страницы заказа.
+- `paymentStatus: null` — заказ до появления оплаты: платят при получении.
+- **Настоящий банк**: реализация `PaymentProvider`, ручка для его уведомлений
+  (с проверкой подписи), значение в `PAYMENT_PROVIDER`. `TestPaymentsController`
+  при этом убрать: он позволяет «оплатить» без денег.
 
 ## 5. WebSocket (есть)
 
@@ -321,9 +355,10 @@ Dockerfile            многоступенчатая сборка; при ст
   паузой). Комнаты: `user:<id>` всем,
   `staff` — бариста, менеджеру, админу.
 - События, **после** записи в БД:
-  - `order.created` → `staff`, `StaffOrderDto`;
+  - `order.created` → `staff`, `StaffOrderDto` — после оплаты, а не оформления;
   - `order.updated` → `staff` — `StaffOrderDto`, `user:<владелец>` —
-    `OrderDto` (без имени клиента).
+    `OrderDto` (без имени клиента). Гостя в сокете нет: его страница опрашивает
+    `GET /orders/track/:token`.
 - Один процесс API; несколько инстансов потребуют Redis-адаптер socket.io.
 
 ## 6. Окружение
@@ -343,6 +378,7 @@ env роняет приложение сразу с перечнем ошибо�
 | `JWT_TTL_SECONDS` | срок токена и cookie, по умолчанию 604800 (7 дней) | ✔ |
 | `COOKIE_DOMAIN` | домен cookie в проде (`.cofelier.kz`); пусто — текущий хост | ✔ |
 | `TRUST_PROXY` | сколько прокси перед API доверять в `X-Forwarded-For` (IP для лимита входа), по умолчанию 0 | ✔ |
+| `PAYMENT_PROVIDER` | кто проводит оплату: пока только `test` (без денег); в проде обязательна, иначе API не стартует | ✔ |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | первый админ при старте API (только вместе, пароль от 12 символов) | ✔ |
 | `ADMIN_RESET_PASSWORD` | `true` — разово сбросить роль, доступ и пароль этого аккаунта | ✔ |
 | `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_PUBLIC_URL` | хранилище фото меню; все вместе или ни одной (без них загрузка фото — `503`) | ✔ |

@@ -33,6 +33,7 @@ deploy`) и запускает `node dist/main`.
    | `FRONTEND_URL` | адрес сайта на Vercel, например `https://cofelier.vercel.app` (без `/` в конце) |
    | `COOKIE_DOMAIN` | не задавать |
    | `TRUST_PROXY` | `2` — сайт Vercel и прокси Railway; иначе лимит входа общий на всех клиентов. Проверить: 11 неверных входов с одного устройства дают `429`, с другого в ту же минуту — нет |
+   | `PAYMENT_PROVIDER` | `test` — тестовая оплата: **деньги не списываются**, заказ «оплачивает» любой. Без переменной API не стартует |
 
    `PORT` Railway передаёт сам.
 4. Сервис бэкенда → **Settings → Networking → Generate Domain**.
@@ -88,6 +89,7 @@ deploy`) и запускает `node dist/main`.
 | --- | --- |
 | `P1001: Can't reach database server at localhost:5432`, контейнер перезапускается | `DATABASE_URL` скопирован из локального `.env`; нужен `${{Postgres.DATABASE_URL}}` |
 | Падает на старте с `Неверные переменные окружения: JWT_SECRET` | не задан или короче 32 символов |
+| Падает на старте: `PAYMENT_PROVIDER: в проде задаётся явно` | добавить `PAYMENT_PROVIDER=test` (п. 3) |
 | На сайте после входа снова страница входа | сайт ходит в API напрямую, а не через `/api` своего домена; на Vercel не задан `BACKEND_URL` или старая сборка |
 | Очередь заказов «Нет связи» | `FRONTEND_URL` на Railway не совпадает с адресом сайта (CORS Socket.IO) или на Vercel не задан `NEXT_PUBLIC_SOCKET_URL` |
 | Фото были, после деплоя пропали (режим «диск») | не подключён Volume или `UPLOADS_DIR` не на нём (п. 8) |
